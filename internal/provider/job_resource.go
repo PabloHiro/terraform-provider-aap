@@ -348,15 +348,18 @@ func (r *JobResource) Create(ctx context.Context, req resource.CreateRequest, re
 
 	// Launch job and wait for completion if configured
 	resp.Diagnostics.Append(r.launchAndWait(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+
+	// Save the launched run into state only when a run was actually
+	// launched (its URL was populated by ParseHTTPResponse). On launch
+	// validation failure or API rejection the state stays null so the
+	// next apply retries the launch; after a terminal failure or a wait
+	// timeout the run's URL and latest observed status are recorded and
+	// Terraform marks the resource tainted.
+	if data.URL.IsNull() {
 		return
 	}
 
-	// Save updated data into Terraform state
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
 }
 
 func (r *JobResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -422,15 +425,29 @@ func (r *JobResource) Update(ctx context.Context, req resource.UpdateRequest, re
 
 	// Launch job and wait for completion if configured
 	resp.Diagnostics.Append(r.launchAndWait(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
+
+	// Keep the prior state when no run was launched (launch validation
+	// failure or API rejection) so the next apply retries the launch.
+	if data.URL.IsNull() {
 		return
 	}
 
-	// Save updated data into Terraform state
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
+	// A wait timeout or polling error leaves the run in a non-final
+	// state: record the new run's URL and latest observed status (the
+	// pending/retry signal) but keep the prior triggers, committing the
+	// new triggers only once the wait completed — including terminal
+	// failures.
+	if resp.Diagnostics.HasError() && !IsFinalStateAAPJob(data.Status.ValueString()) {
+		var priorData JobResourceModel
+		getStateDiags := req.State.Get(ctx, &priorData)
+		resp.Diagnostics.Append(getStateDiags...)
+		if getStateDiags.HasError() {
+			return
+		}
+		data.Triggers = priorData.Triggers
 	}
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
 // Delete is intentionally left blank Job and Workflow Job Resources.
@@ -629,13 +646,17 @@ func (r *JobResource) launchAndWait(
 			})
 		}
 		err := retry.RetryContext(ctx, timeout, retryUntilAAPJobReachesAnyFinalState(ctx, r.client, retryProgressFunc, data.URL.ValueString(), &status))
+		// Retain the latest observed status even on timeout or polling
+		// error, so Create/Update record it in state instead of the
+		// launch-time value. Preserve the launch-time value when no
+		// status was obtained.
+		if status != "" {
+			data.Status = types.StringValue(status)
+		}
 		if err != nil {
 			diags.Append(diag.NewErrorDiagnostic("error when waiting for AAP job to complete", err.Error()))
-		}
-		if diags.HasError() {
 			return diags
 		}
-		data.Status = types.StringValue(status)
 		// Resources must fail on job failure
 		if status == "failed" || status == "error" || status == "canceled" {
 			diags.AddError(

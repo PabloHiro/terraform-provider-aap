@@ -17,6 +17,7 @@ import (
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
@@ -1029,6 +1030,20 @@ func TestAccAAPWorkflowJob_waitForCompletionWithFailure(t *testing.T) {
 				Config:      testAccBasicWorkflowJob(jobTemplateID),
 				ExpectError: regexp.MustCompile("AAP workflow job failed"),
 			},
+			{
+				// The failed run must remain in state (tainted), so the
+				// next apply replaces it. Refresh reads the run's terminal
+				// state, and the follow-up plan must be non-empty
+				// (destroy of the tainted run + creation of a new one).
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check: resource.ComposeTestCheckFunc(
+					// Matches both the AAP 2.4 (/api/v2/workflow_jobs/N/) and
+					// AAP 2.5+ (/api/controller/v2/workflow_jobs/N/) API layouts.
+					resource.TestMatchResourceAttr("aap_workflow_job.test", "url", regexp.MustCompile(`/v2/workflow_jobs/\d+/`)),
+					resource.TestCheckResourceAttr("aap_workflow_job.test", "status", "failed"),
+				),
+			},
 		},
 	})
 }
@@ -1200,6 +1215,219 @@ func TestAccAAPWorkflowJobDisappears(t *testing.T) {
 			},
 		},
 	})
+}
+
+// TestWorkflowJobResourceCreateFailedJobRecordedInState verifies that when
+// a workflow job reaches a failed final state during Create, the run's URL
+// and terminal status are still written to state so the resource remains
+// inspectable and Terraform marks it tainted.
+func TestWorkflowJobResourceCreateFailedJobRecordedInState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks: failedLaunchMocks(
+			[]byte(`{"workflow_job_template":123,"url":"/api/v2/workflow_jobs/456/","status":"pending"}`)),
+		schemaFn: workflowJobResource.Schema,
+		planOverrides: map[string]any{
+			"workflow_job_template_id":            int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(120),
+		},
+		run:        runCreate(workflowJobResource),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/workflow_jobs/456/",
+		wantStatus: "failed",
+	})
+}
+
+// TestWorkflowJobResourceUpdateFailedJobRecordedInState verifies that when
+// a workflow job reaches a failed final state during Update, the run's URL
+// and terminal status are still written to state and the new triggers are
+// committed.
+func TestWorkflowJobResourceUpdateFailedJobRecordedInState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks: failedLaunchMocks(
+			[]byte(`{"workflow_job_template":123,"url":"/api/v2/workflow_jobs/789/","status":"pending"}`)),
+		schemaFn: workflowJobResource.Schema,
+		planOverrides: map[string]any{
+			"workflow_job_template_id":            int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(120),
+		},
+		run:        runUpdate(t, workflowJobResource, nil),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/workflow_jobs/789/",
+		wantStatus: "failed",
+	})
+}
+
+// TestWorkflowJobResourceCreateLaunchRejectedKeepsStateNull verifies that
+// when the launch is rejected before a run is created (validation failure
+// or API rejection), Create leaves the state null so the next apply
+// retries.
+func TestWorkflowJobResourceCreateLaunchRejectedKeepsStateNull(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks:   rejectedLaunchMocks(),
+		schemaFn:      workflowJobResource.Schema,
+		planOverrides: map[string]any{"workflow_job_template_id": int64(123)},
+		run:           runCreate(workflowJobResource),
+		extract:       func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+	})
+}
+
+// TestWorkflowJobResourceUpdateLaunchRejectedPreservesPriorState verifies
+// that when the launch is rejected before a run is created, Update
+// preserves the prior state so the next apply retries.
+func TestWorkflowJobResourceUpdateLaunchRejectedPreservesPriorState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks:   rejectedLaunchMocks(),
+		schemaFn:      workflowJobResource.Schema,
+		planOverrides: map[string]any{"workflow_job_template_id": int64(123)},
+		run: runUpdate(t, workflowJobResource, map[string]tftypes.Value{
+			"url":    tftypes.NewValue(tftypes.String, "/api/v2/workflow_jobs/100/"),
+			"status": tftypes.NewValue(tftypes.String, statusSuccessfulConst),
+		}),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/workflow_jobs/100/",
+		wantStatus: statusSuccessfulConst,
+	})
+}
+
+// TestWorkflowJobResourceCreateWaitTimeoutRecordsLatestStatus verifies
+// that when the wait for completion times out while the run is still in a
+// non-final state, Create records the new run's URL and the latest
+// observed status.
+func TestWorkflowJobResourceCreateWaitTimeoutRecordsLatestStatus(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"workflow_job_template":123,"url":"/api/v2/workflow_jobs/456/","status":"pending"}`)),
+		schemaFn: workflowJobResource.Schema,
+		planOverrides: map[string]any{
+			"workflow_job_template_id":            int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+		},
+		run:        runCreate(workflowJobResource),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/workflow_jobs/456/",
+		wantStatus: "running",
+	})
+}
+
+// TestWorkflowJobResourceUpdateWaitTimeoutUnreadablePriorState verifies
+// that when the wait for completion times out and the prior state cannot
+// be read, Update leaves the state untouched instead of committing
+// partial data.
+func TestWorkflowJobResourceUpdateWaitTimeoutUnreadablePriorState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"workflow_job_template":123,"url":"/api/v2/workflow_jobs/789/","status":"pending"}`)),
+		schemaFn: workflowJobResource.Schema,
+		planOverrides: map[string]any{
+			"workflow_job_template_id":            int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+		},
+		// A null prior state makes the state read fail, exercising the
+		// defensive path that leaves the state untouched.
+		run:        runUpdate(t, workflowJobResource, nil),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "",
+		wantStatus: "",
+	})
+}
+
+// TestWorkflowJobResourceUpdateWaitTimeoutPreservesPriorTriggers verifies
+// that when the wait for completion times out while the run is still in a
+// non-final state, Update records the new run's URL and latest observed
+// status but keeps the prior triggers, committing the new triggers only
+// once the wait completed.
+func TestWorkflowJobResourceUpdateWaitTimeoutPreservesPriorTriggers(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	workflowJobResource := &WorkflowJobResource{client: mockClient}
+
+	model := testFailedRunRecordedInState(t, mockClient, failedRunTestCase[WorkflowJobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"workflow_job_template":123,"url":"/api/v2/workflow_jobs/789/","status":"pending"}`)),
+		schemaFn: workflowJobResource.Schema,
+		planOverrides: map[string]any{
+			"workflow_job_template_id":            int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+			"triggers": map[string]tftypes.Value{
+				"revision": tftypes.NewValue(tftypes.String, "new"),
+			},
+		},
+		run: runUpdate(t, workflowJobResource, map[string]tftypes.Value{
+			"url":    tftypes.NewValue(tftypes.String, "/api/v2/workflow_jobs/100/"),
+			"status": tftypes.NewValue(tftypes.String, statusSuccessfulConst),
+			"triggers": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+				"revision": tftypes.NewValue(tftypes.String, "old"),
+			}),
+		}),
+		extract:    func(m WorkflowJobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/workflow_jobs/789/",
+		wantStatus: "running",
+	})
+
+	gotTrigger, ok := model.Triggers.Elements()["revision"]
+	if !ok {
+		t.Fatal("expected triggers in state")
+	}
+	if got := gotTrigger.(basetypes.StringValue).ValueString(); got != "old" {
+		t.Errorf("expected prior triggers %q to be preserved in state, got %q", "old", got)
+	}
 }
 
 func TestWorkflowJobResourceLaunchAndWait(t *testing.T) {

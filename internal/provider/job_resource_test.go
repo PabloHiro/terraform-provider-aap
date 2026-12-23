@@ -17,8 +17,11 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	resourceschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-framework/types/basetypes"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-log/tflogtest"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
 	"github.com/hashicorp/terraform-plugin-testing/helper/acctest"
@@ -1044,6 +1047,20 @@ func TestAccAAPJob_WaitForCompletion_Failed(t *testing.T) {
 				Config:      testAccJobWithWaitForCompletionFailed(jobTemplateID),
 				ExpectError: regexp.MustCompile("AAP job failed"),
 			},
+			{
+				// The failed run must remain in state (tainted), so the
+				// next apply replaces it. Refresh reads the run's terminal
+				// state, and the follow-up plan must be non-empty
+				// (destroy of the tainted run + creation of a new one).
+				RefreshState:       true,
+				ExpectNonEmptyPlan: true,
+				Check: resource.ComposeTestCheckFunc(
+					// Matches both the AAP 2.4 (/api/v2/jobs/N/) and
+					// AAP 2.5+ (/api/controller/v2/jobs/N/) API layouts.
+					resource.TestMatchResourceAttr("aap_job.test", "url", regexp.MustCompile(`/v2/jobs/\d+/`)),
+					resource.TestCheckResourceAttr("aap_job.test", "status", "failed"),
+				),
+			},
 		},
 	})
 }
@@ -1084,14 +1101,409 @@ func TestJobResourceLaunchAndWait(t *testing.T) {
 	}
 }
 
+// TestJobResourceCreateFailedJobRecordedInState verifies that when a job
+// reaches a failed final state during Create, the run's URL and terminal
+// status are still written to state so the resource remains inspectable
+// and Terraform marks it tainted.
+func TestJobResourceCreateFailedJobRecordedInState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks: failedLaunchMocks(
+			[]byte(`{"job_template":123,"url":"/api/v2/jobs/456/","status":"pending"}`)),
+		schemaFn: jobResource.Schema,
+		planOverrides: map[string]any{
+			"job_template_id":                     int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(120),
+		},
+		run:        runCreate(jobResource),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/jobs/456/",
+		wantStatus: "failed",
+	})
+}
+
+// TestJobResourceUpdateFailedJobRecordedInState verifies that when a job
+// reaches a failed final state during Update, the run's URL and terminal
+// status are still written to state and the new triggers are committed.
+func TestJobResourceUpdateFailedJobRecordedInState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks: failedLaunchMocks(
+			[]byte(`{"job_template":123,"url":"/api/v2/jobs/789/","status":"pending"}`)),
+		schemaFn: jobResource.Schema,
+		planOverrides: map[string]any{
+			"job_template_id":                     int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(120),
+		},
+		run:        runUpdate(t, jobResource, nil),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/jobs/789/",
+		wantStatus: "failed",
+	})
+}
+
+// TestJobResourceCreateLaunchRejectedKeepsStateNull verifies that when the
+// launch is rejected before a run is created (validation failure or API
+// rejection), Create leaves the state null so the next apply retries.
+func TestJobResourceCreateLaunchRejectedKeepsStateNull(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks:   rejectedLaunchMocks(),
+		schemaFn:      jobResource.Schema,
+		planOverrides: map[string]any{"job_template_id": int64(123)},
+		run:           runCreate(jobResource),
+		extract:       func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+	})
+}
+
+// TestJobResourceUpdateLaunchRejectedPreservesPriorState verifies that
+// when the launch is rejected before a run is created, Update preserves
+// the prior state so the next apply retries.
+func TestJobResourceUpdateLaunchRejectedPreservesPriorState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks:   rejectedLaunchMocks(),
+		schemaFn:      jobResource.Schema,
+		planOverrides: map[string]any{"job_template_id": int64(123)},
+		run: runUpdate(t, jobResource, map[string]tftypes.Value{
+			"url":    tftypes.NewValue(tftypes.String, "/api/v2/jobs/100/"),
+			"status": tftypes.NewValue(tftypes.String, statusSuccessfulConst),
+		}),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/jobs/100/",
+		wantStatus: statusSuccessfulConst,
+	})
+}
+
+// TestJobResourceCreateWaitTimeoutRecordsLatestStatus verifies that when
+// the wait for completion times out while the run is still in a non-final
+// state, Create records the new run's URL and the latest observed status.
+func TestJobResourceCreateWaitTimeoutRecordsLatestStatus(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"job_template":123,"url":"/api/v2/jobs/456/","status":"pending"}`)),
+		schemaFn: jobResource.Schema,
+		planOverrides: map[string]any{
+			"job_template_id":                     int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+		},
+		run:        runCreate(jobResource),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/jobs/456/",
+		wantStatus: "running",
+	})
+}
+
+// TestJobResourceUpdateWaitTimeoutPreservesPriorTriggers verifies that
+// when the wait for completion times out while the run is still in a
+// non-final state, Update records the new run's URL and latest observed
+// status but keeps the prior triggers, committing the new triggers only
+// once the wait completed.
+func TestJobResourceUpdateWaitTimeoutPreservesPriorTriggers(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	model := testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"job_template":123,"url":"/api/v2/jobs/789/","status":"pending"}`)),
+		schemaFn: jobResource.Schema,
+		planOverrides: map[string]any{
+			"job_template_id":                     int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+			"triggers": map[string]tftypes.Value{
+				"revision": tftypes.NewValue(tftypes.String, "new"),
+			},
+		},
+		run: runUpdate(t, jobResource, map[string]tftypes.Value{
+			"url":    tftypes.NewValue(tftypes.String, "/api/v2/jobs/100/"),
+			"status": tftypes.NewValue(tftypes.String, statusSuccessfulConst),
+			"triggers": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+				"revision": tftypes.NewValue(tftypes.String, "old"),
+			}),
+		}),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "/api/v2/jobs/789/",
+		wantStatus: "running",
+	})
+
+	gotTrigger, ok := model.Triggers.Elements()["revision"]
+	if !ok {
+		t.Fatal("expected triggers in state")
+	}
+	if got := gotTrigger.(basetypes.StringValue).ValueString(); got != "old" {
+		t.Errorf("expected prior triggers %q to be preserved in state, got %q", "old", got)
+	}
+}
+
+// TestJobResourceUpdateWaitTimeoutUnreadablePriorState verifies that when
+// the wait for completion times out and the prior state cannot be read,
+// Update leaves the state untouched instead of committing partial data.
+func TestJobResourceUpdateWaitTimeoutUnreadablePriorState(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClient := NewMockProviderHTTPClient(ctrl)
+	jobResource := &JobResource{client: mockClient}
+
+	testFailedRunRecordedInState(t, mockClient, failedRunTestCase[JobResourceModel]{
+		launchMocks: runningLaunchMocks(
+			[]byte(`{"job_template":123,"url":"/api/v2/jobs/789/","status":"pending"}`)),
+		schemaFn: jobResource.Schema,
+		planOverrides: map[string]any{
+			"job_template_id":                     int64(123),
+			"wait_for_completion":                 true,
+			"wait_for_completion_timeout_seconds": int64(1),
+		},
+		// A null prior state makes the state read fail, exercising the
+		// defensive path that leaves the state untouched.
+		run:        runUpdate(t, jobResource, nil),
+		extract:    func(m JobResourceModel) (string, string) { return m.URL.ValueString(), m.Status.ValueString() },
+		wantURL:    "",
+		wantStatus: "",
+	})
+}
+
+// failedRunTestCase describes a Create or Update test against a mock
+// client whose launch outcome must be reflected in state. It is shared
+// between the Job and Workflow Job resources.
+type failedRunTestCase[M any] struct {
+	launchMocks   launchAndWaitTestCase
+	schemaFn      func(context.Context, fwresource.SchemaRequest, *fwresource.SchemaResponse)
+	planOverrides map[string]any
+	run           func(ctx context.Context, planRaw tftypes.Value, schema resourceschema.Schema) (tfsdk.State, diag.Diagnostics)
+	extract       func(m M) (url, status string)
+	wantURL       string
+	wantStatus    string
+}
+
+// testFailedRunRecordedInState drives a Create or Update (via run)
+// against a mock client, expects error diagnostics, and verifies the run
+// URL and status recorded in state. It returns the resulting state model
+// for extra assertions by the caller.
+func testFailedRunRecordedInState[M any](t *testing.T, mockClient *MockProviderHTTPClient, tc failedRunTestCase[M]) M {
+	t.Helper()
+
+	expectLaunchMocks(mockClient, tc.launchMocks)
+
+	schemaResp := &fwresource.SchemaResponse{}
+	tc.schemaFn(t.Context(), fwresource.SchemaRequest{}, schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("unexpected schema error: %v", schemaResp.Diagnostics)
+	}
+
+	attrTypes, planValues := testPlanObjectFromSchema(t.Context(), schemaResp.Schema)
+	for name, value := range tc.planOverrides {
+		if v, ok := value.(tftypes.Value); ok {
+			planValues[name] = v
+		} else {
+			planValues[name] = tftypes.NewValue(attrTypes[name], value)
+		}
+	}
+	planRaw := tftypes.NewValue(tftypes.Object{AttributeTypes: attrTypes}, planValues)
+
+	state, diags := tc.run(t.Context(), planRaw, schemaResp.Schema)
+
+	if !diags.HasError() {
+		t.Fatal("expected an error diagnostic for a failed job")
+	}
+
+	var model M
+	if !state.Raw.IsNull() {
+		var getStateDiags diag.Diagnostics
+		getStateDiags.Append(state.Get(t.Context(), &model)...)
+		if getStateDiags.HasError() {
+			t.Fatalf("unexpected error reading state: %v", getStateDiags)
+		}
+	}
+
+	gotURL, gotStatus := tc.extract(model)
+	if gotURL != tc.wantURL {
+		t.Errorf("expected failed run URL %q in state, got %q", tc.wantURL, gotURL)
+	}
+	if gotStatus != tc.wantStatus {
+		t.Errorf("expected status %q in state, got %q", tc.wantStatus, gotStatus)
+	}
+	return model
+}
+
+// runCreate builds a run closure that invokes the resource's Create with
+// the prepared plan and a null initial state.
+func runCreate(res interface {
+	Create(context.Context, fwresource.CreateRequest, *fwresource.CreateResponse)
+}) func(ctx context.Context, planRaw tftypes.Value, schema resourceschema.Schema) (tfsdk.State, diag.Diagnostics) {
+	return func(ctx context.Context, planRaw tftypes.Value, schema resourceschema.Schema) (tfsdk.State, diag.Diagnostics) {
+		req := fwresource.CreateRequest{
+			Config: tfsdk.Config{Raw: planRaw, Schema: schema},
+			Plan:   tfsdk.Plan{Raw: planRaw, Schema: schema},
+		}
+		resp := fwresource.CreateResponse{
+			State:       tfsdk.State{Raw: tftypes.NewValue(planRaw.Type(), nil), Schema: schema},
+			Diagnostics: diag.Diagnostics{},
+		}
+		res.Create(ctx, req, &resp)
+		return resp.State, resp.Diagnostics
+	}
+}
+
+// runUpdate builds a run closure that invokes the resource's Update with
+// the prepared plan and a prior state derived from the plan values with
+// the given overrides applied (a null prior state when overrides is nil).
+func runUpdate(
+	t *testing.T,
+	res interface {
+		Update(context.Context, fwresource.UpdateRequest, *fwresource.UpdateResponse)
+	},
+	priorStateOverrides map[string]tftypes.Value,
+) func(ctx context.Context, planRaw tftypes.Value, schema resourceschema.Schema) (tfsdk.State, diag.Diagnostics) {
+	t.Helper()
+	return func(ctx context.Context, planRaw tftypes.Value, schema resourceschema.Schema) (tfsdk.State, diag.Diagnostics) {
+		priorRaw := tftypes.NewValue(planRaw.Type(), nil)
+		if priorStateOverrides != nil {
+			priorRaw = testStateWithOverrides(t, planRaw, priorStateOverrides)
+		}
+		req := fwresource.UpdateRequest{
+			Config: tfsdk.Config{Raw: planRaw, Schema: schema},
+			Plan:   tfsdk.Plan{Raw: planRaw, Schema: schema},
+			State:  tfsdk.State{Raw: priorRaw, Schema: schema},
+		}
+		resp := fwresource.UpdateResponse{
+			State:       tfsdk.State{Raw: priorRaw, Schema: schema},
+			Diagnostics: diag.Diagnostics{},
+		}
+		res.Update(ctx, req, &resp)
+		return resp.State, resp.Diagnostics
+	}
+}
+
+// testStateWithOverrides copies a plan object's values into a state
+// object with the given attribute overrides applied.
+func testStateWithOverrides(t *testing.T, planRaw tftypes.Value, overrides map[string]tftypes.Value) tftypes.Value {
+	t.Helper()
+	var valueMap map[string]tftypes.Value
+	if err := planRaw.As(&valueMap); err != nil {
+		t.Fatalf("unexpected error reading plan values: %v", err)
+	}
+	// Copy the values into a new map: the map backing the plan value may
+	// be shared, and overriding it in place would mutate the plan too.
+	stateMap := make(map[string]tftypes.Value, len(valueMap)+len(overrides))
+	for name, value := range valueMap {
+		stateMap[name] = value
+	}
+	for name, value := range overrides {
+		stateMap[name] = value
+	}
+	return tftypes.NewValue(planRaw.Type(), stateMap)
+}
+
+// failedLaunchMocks returns the shared launch mocks for a run that ends
+// in the "failed" final state while waiting for completion.
+func failedLaunchMocks(launchResponse []byte) launchAndWaitTestCase {
+	return launchAndWaitTestCase{
+		name:               "launch with wait - failed",
+		waitForCompletion:  true,
+		waitTimeout:        120,
+		mockLaunchResponse: launchResponse,
+		mockJobStatus:      "failed",
+	}
+}
+
+// rejectedLaunchMocks returns launch mocks where the launch POST is
+// rejected by the API, so no run is created.
+func rejectedLaunchMocks() launchAndWaitTestCase {
+	return launchAndWaitTestCase{
+		name:               "launch rejected",
+		mockLaunchResponse: []byte(`{"detail":"launch rejected"}`),
+		mockLaunchStatus:   http.StatusBadRequest,
+	}
+}
+
+// runningLaunchMocks returns launch mocks for a run that stays in a
+// non-final state until the wait times out.
+func runningLaunchMocks(launchResponse []byte) launchAndWaitTestCase {
+	return launchAndWaitTestCase{
+		name:               "launch with wait - never final",
+		waitForCompletion:  true,
+		waitTimeout:        1,
+		mockLaunchResponse: launchResponse,
+		mockJobStatus:      "running",
+		pollAnyTimes:       true,
+	}
+}
+
+// testPlanObjectFromSchema builds the tftypes object type for a resource
+// schema plus a map of null values for every attribute, ready to be
+// overridden with concrete values by the caller.
+func testPlanObjectFromSchema(ctx context.Context, schema resourceschema.Schema) (map[string]tftypes.Type, map[string]tftypes.Value) {
+	attrTypes := map[string]tftypes.Type{}
+	planValues := map[string]tftypes.Value{}
+	for name, attribute := range schema.GetAttributes() {
+		attrTypes[name] = attribute.GetType().TerraformType(ctx)
+		planValues[name] = tftypes.NewValue(attrTypes[name], nil)
+	}
+	return attrTypes, planValues
+}
+
 // launchAndWaitTestCase is shared between Job and WorkflowJob launchAndWait tests.
 type launchAndWaitTestCase struct {
 	name               string
 	waitForCompletion  bool
 	waitTimeout        int64
 	mockLaunchResponse []byte
-	mockJobStatus      string
-	expectError        bool
+	// mockLaunchStatus is the HTTP status of the launch POST response;
+	// zero means the default StatusCreated.
+	mockLaunchStatus int
+	mockJobStatus    string
+	// pollAnyTimes allows unlimited status polls instead of exactly one,
+	// for runs that never reach a final state before the wait times out.
+	pollAnyTimes bool
+	expectError  bool
 }
 
 func launchAndWaitTestCases(templateField, url string) []launchAndWaitTestCase {
@@ -1158,17 +1570,25 @@ func expectLaunchMocks(mockClient *MockProviderHTTPClient, tc launchAndWaitTestC
 		Return(&http.Response{StatusCode: http.StatusOK}, []byte(`{"ask_variables_on_launch": false}`), nil).
 		Times(1)
 
+	launchStatus := tc.mockLaunchStatus
+	if launchStatus == 0 {
+		launchStatus = http.StatusCreated
+	}
 	mockClient.EXPECT().getAPIEndpoint().Return("/api/v2").Times(1)
 	mockClient.EXPECT().
 		doRequest(http.MethodPost, gomock.Any(), nil, gomock.Any()).
-		Return(&http.Response{StatusCode: http.StatusCreated}, tc.mockLaunchResponse, nil).
+		Return(&http.Response{StatusCode: launchStatus, Request: &http.Request{Method: http.MethodPost}}, tc.mockLaunchResponse, nil).
 		Times(1)
 
 	if tc.waitForCompletion {
-		mockClient.EXPECT().
+		getCall := mockClient.EXPECT().
 			Get(gomock.Any()).
-			Return([]byte(fmt.Sprintf(`{"status":"%s"}`, tc.mockJobStatus)), nil).
-			Times(1)
+			Return([]byte(fmt.Sprintf(`{"status":"%s"}`, tc.mockJobStatus)), nil)
+		if tc.pollAnyTimes {
+			getCall.AnyTimes()
+		} else {
+			getCall.Times(1)
+		}
 	}
 }
 
